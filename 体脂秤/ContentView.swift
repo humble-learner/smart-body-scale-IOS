@@ -334,7 +334,7 @@ struct ProfileView: View {
         NavigationStack { Form {
             Section("我的设备") {
                 HStack { Image(systemName: "scalemass").foregroundStyle(.teal); VStack(alignment: .leading) { Text(scale.deviceName ?? "AFU Welland 体脂秤"); Text(scale.connectionState.title).font(.caption).foregroundStyle(.secondary) }; Spacer(); Circle().fill(scale.connectionState.color).frame(width: 9, height: 9) }
-                Button { scale.startScan() } label: { Label("重新连接", systemImage: "arrow.clockwise") }
+                Button { scale.reconnect() } label: { Label("重新连接", systemImage: "arrow.clockwise") }
                 Button(role: .destructive) { scale.unpair(); hasPairedScale = false } label: { Label("更换体脂秤", systemImage: "arrow.triangle.2.circlepath") }
             }
             Section("个人资料") { Picker("性别", selection: $profile.sex) { Text("女").tag(Sex.female); Text("男").tag(Sex.male) }; DatePicker("出生日期", selection: $profile.birthDate, in: ...Date(), displayedComponents: .date); Stepper("身高 \(Int(profile.height)) cm", value: $profile.height, in: 100...230) }
@@ -589,7 +589,16 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
         }
         central = CBCentralManager(delegate: self, queue: .main); loadHistory(); log("ScaleManager initialized")
     }
+    var isConnected: Bool { activePeripheral?.state == .connected }
     func startScan() {
+        // Already connected (or connecting): scanning again would flip the
+        // UI back to "searching" even though data is flowing.
+        if let activePeripheral, activePeripheral.state == .connected || activePeripheral.state == .connecting {
+            isScanning = false
+            connectionState = isMeasuring ? .measuring : .connected
+            return
+        }
+        if isScanning { return }
         discoveredDevices = []
         isScanning = true
         guard central.state == .poweredOn else {
@@ -610,6 +619,15 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
         }
         scanTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
+    }
+    func reconnect() {
+        if let activePeripheral, activePeripheral.state == .connected || activePeripheral.state == .connecting {
+            // didDisconnectPeripheral restarts the scan for a paired scale.
+            connectionState = .scanning
+            central.cancelPeripheralConnection(activePeripheral)
+        } else {
+            startScan()
+        }
     }
     func connect(_ device: DiscoveredScale, isManual: Bool = true) {
         central.stopScan(); scanTimeout?.cancel(); isScanning = false
@@ -660,7 +678,9 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         log("[BLE] Central manager state updated: \(central.state.rawValue)")
         if central.state == .poweredOn {
-            if isScanning {
+            if isConnected {
+                connectionState = isMeasuring ? .measuring : .connected
+            } else if isScanning {
                 connectionState = .scanning
                 central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
             } else {
@@ -704,11 +724,14 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
     }
     
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         log("[BLE] Failed to connect")
+        activePeripheral = nil
         connectionState = .idle
     }
     
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         log("[BLE] Disconnected")
         connectionState = .idle
         activePeripheral = nil
