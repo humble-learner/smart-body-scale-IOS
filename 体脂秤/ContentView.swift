@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Foundation
 @preconcurrency import CoreBluetooth
 import Combine
@@ -17,6 +18,7 @@ import Combine
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var scale: ScaleManager
     @EnvironmentObject private var profile: UserProfile
     @State private var tab = 0
@@ -41,6 +43,7 @@ struct ContentView: View {
         }
         .tint(.teal)
         .onAppear { scale.profile = profile }
+        .onChange(of: scenePhase) { phase in if phase == .active { scale.startScan() } }
         .onAppear { promptForInitialMemberIfNeeded() }
         .onChange(of: hasPairedScale) { _ in promptForInitialMemberIfNeeded() }
         .onChange(of: scale.unrecognizedWeight) { weight in
@@ -609,13 +612,38 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
             }
             return
         }
+        // A scale still connected to the phone stops advertising, so a
+        // scan would never find it after an app relaunch. Adopt the
+        // already-connected paired peripheral first.
+        if let pairedPeripheralID, let uuid = UUID(uuidString: pairedPeripheralID),
+           let connected = central.retrieveConnectedPeripherals(withServices: [serviceUUID])
+               .first(where: { $0.identifier == uuid }) {
+            activePeripheral = connected
+            connected.delegate = self
+            deviceName = connected.name
+            isScanning = false
+            connectionState = .connected
+            connected.discoverServices([serviceUUID])
+            return
+        }
         connectionState = .scanning
         central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        // Also ask iOS to connect to the known paired scale directly;
+        // this succeeds even if its advertisement is missed.
+        if let pairedPeripheralID, let uuid = UUID(uuidString: pairedPeripheralID),
+           let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+            activePeripheral = known
+            central.connect(known)
+        }
         scanTimeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.isScanning else { return }
             self.central.stopScan(); self.isScanning = false
-            if self.connectionState == .scanning { self.connectionState = .idle }
+            if self.isConnected {
+                self.connectionState = self.isMeasuring ? .measuring : .connected
+            } else if self.connectionState == .scanning {
+                self.connectionState = .idle
+            }
         }
         scanTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
@@ -681,8 +709,8 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             if isConnected {
                 connectionState = isMeasuring ? .measuring : .connected
             } else if isScanning {
-                connectionState = .scanning
-                central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+                isScanning = false
+                startScan()
             } else {
                 connectionState = .idle
             }
