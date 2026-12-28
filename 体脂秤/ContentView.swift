@@ -3,6 +3,7 @@ import UIKit
 import Foundation
 @preconcurrency import CoreBluetooth
 import Combine
+import HealthKit
 
 @main struct AntAfouScaleApp: App {
     @StateObject private var scale = ScaleManager()
@@ -331,6 +332,7 @@ struct ProfileView: View {
     @EnvironmentObject private var profile: UserProfile
     @EnvironmentObject private var scale: ScaleManager
     @AppStorage("afu.hasPairedScale") private var hasPairedScale = false
+    @AppStorage("afu.healthSyncEnabled") private var healthSyncEnabled = true
     @State private var showingAddMember = false
     @State private var showingDeleteAll = false
     var body: some View {
@@ -352,7 +354,11 @@ struct ProfileView: View {
             } footer: {
                 Text("测量完成后会按成员近期体重和参考体重自动归属记录。")
             }
-            Section("说明") { Text("所有测量记录仅保存在本机。体脂率为健康参考数据，不替代医疗诊断。") }
+            Section("Apple 健康") {
+                Toggle("同步到 Apple 健康", isOn: $healthSyncEnabled)
+                Button { scale.syncAllHistoryToHealth() } label: { Label("同步全部历史记录", systemImage: "heart.fill") }
+            }
+            Section("说明") { Text("测量记录保存在本机；开启同步后，体重、体脂率、BMI 和肌肉量会写入 Apple 健康。体脂率为健康参考数据，不替代医疗诊断。") }
             #if DEBUG
             Section("调试日志") {
                 Button("清空日志", role: .destructive) { scale.clearDebugLogs() }
@@ -565,6 +571,10 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
     @Published var unrecognizedWeight: Double?
     @Published var debugLogs: [String] = []
     private var hasSavedMeasurement = false
+    private var lastSavedWeight = 0.0
+    private var lastSavedAt: Date?
+    private var lastPacketAt: Date?
+    private let healthStore = HKHealthStore()
 
     func log(_ message: String) {
         #if DEBUG
@@ -676,8 +686,17 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
     func removeHistory(at offsets: IndexSet) { history.remove(atOffsets: offsets); saveHistory() }
     private func finishMeasurement() {
         guard (2...300).contains(liveWeight), impedance == 0 || (100...3000).contains(impedance), let profile else { return }
-        guard !hasSavedMeasurement else { return }
+        if hasSavedMeasurement {
+            // A different stable weight, or a new stable reading well after
+            // the last save, is a new measurement even if the scale never
+            // sent an unstable/zero packet in between.
+            let weightChanged = abs(liveWeight - lastSavedWeight) > 0.1
+            let longEnough = lastSavedAt.map { Date().timeIntervalSince($0) > 60 } ?? true
+            guard weightChanged || longEnough else { return }
+        }
         hasSavedMeasurement = true
+        lastSavedWeight = liveWeight
+        lastSavedAt = .now
         let isNewMember = profile.shouldSuggestNewMember(for: liveWeight, history: history)
         let member = profile.matchedMember(for: liveWeight, history: history)
         let measurement = BodyAlgorithm.measure(weight: liveWeight, impedance: impedance, member: member)
@@ -686,9 +705,43 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
         if history.count > 1000 { history.removeLast(history.count - 1000) }
         if isNewMember && unrecognizedWeight == nil { unrecognizedWeight = liveWeight }
         saveHistory()
+        syncToHealth(measurement)
         log("[BLE] Stored stable measurement")
     }
     func clearUnrecognizedWeight() { unrecognizedWeight = nil }
+
+    /// Write weight / body fat / BMI / lean mass to Apple Health.
+    /// Sync identifier = measurement id, so re-syncing replaces instead
+    /// of duplicating. No-ops until the user grants Health permission.
+    func syncToHealth(_ measurement: BodyMeasurement) {
+        guard UserDefaults.standard.object(forKey: "afu.healthSyncEnabled") as? Bool ?? true,
+              HKHealthStore.isHealthDataAvailable() else { return }
+        let types: Set<HKSampleType> = [
+            HKQuantityType(.bodyMass), HKQuantityType(.bodyFatPercentage),
+            HKQuantityType(.bodyMassIndex), HKQuantityType(.leanBodyMass)
+        ]
+        healthStore.requestAuthorization(toShare: types, read: []) { [weak self] granted, _ in
+            guard granted, let self else { return }
+            let metadata: [String: Any] = [
+                HKMetadataKeySyncIdentifier: measurement.id.uuidString,
+                HKMetadataKeySyncVersion: 1
+            ]
+            func sample(_ id: HKQuantityTypeIdentifier, _ unit: HKUnit, _ value: Double) -> HKQuantitySample {
+                HKQuantitySample(type: HKQuantityType(id),
+                                 quantity: HKQuantity(unit: unit, doubleValue: value),
+                                 start: measurement.date, end: measurement.date,
+                                 metadata: metadata)
+            }
+            let samples = [
+                sample(.bodyMass, .gramUnit(with: .kilo), measurement.weight),
+                sample(.bodyFatPercentage, .percent(), measurement.bodyFat / 100),
+                sample(.bodyMassIndex, .count(), measurement.bmi),
+                sample(.leanBodyMass, .gramUnit(with: .kilo), measurement.muscle)
+            ]
+            self.healthStore.save(samples) { _, _ in }
+        }
+    }
+    func syncAllHistoryToHealth() { history.forEach { syncToHealth($0) } }
     func assignUnrecognizedMeasurement(to member: FamilyMember) {
         guard let measurement = currentMeasurement, let index = history.firstIndex(where: { $0.id == measurement.id }) else { return }
         let updated = BodyMeasurement(id: measurement.id, date: measurement.date, weight: measurement.weight, impedance: measurement.impedance, bmi: measurement.bmi, bodyFat: measurement.bodyFat, muscle: measurement.muscle, water: measurement.water, protein: measurement.protein, boneMass: measurement.boneMass, memberID: member.id, memberName: member.name)
@@ -821,6 +874,10 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
     
     private func receive(_ data: Data) {
         guard let packet = AFUPacket(data: data) else { return }
+        if let lastPacketAt, Date().timeIntervalSince(lastPacketAt) > 15 {
+            hasSavedMeasurement = false
+        }
+        lastPacketAt = .now
         switch packet.type {
         case .weight:
             liveWeight = packet.weight
@@ -848,12 +905,13 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             if let item = packet.historyMeasurement(profile: profile, history: history) {
                 let isDuplicate = history.first.map {
                     $0.weight == item.weight && $0.impedance == item.impedance
-                        && item.date.timeIntervalSince($0.date) < 300
+                        && item.date.timeIntervalSince($0.date) < 60
                 } ?? false
                 if !isDuplicate {
                     history.insert(item, at: 0)
                     if history.count > 1000 { history.removeLast(history.count - 1000) }
                     saveHistory()
+                    syncToHealth(item)
                 }
             }
         case .settings:
