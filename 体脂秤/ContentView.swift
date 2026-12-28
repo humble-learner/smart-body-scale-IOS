@@ -392,7 +392,7 @@ struct AddFamilyMemberView: View {
     var body: some View {
         NavigationStack { Form {
             TextField("称呼", text: $name)
-                .onChange(of: name) { if name.count > 32 { name = String(name.prefix(32)) } }
+                .onChange(of: name) { newName in if newName.count > 32 { name = String(newName.prefix(32)) } }
             Picker("性别", selection: $sex) { Text("女").tag(Sex.female); Text("男").tag(Sex.male) }
             DatePicker("出生日期", selection: $birthDate, in: ...Date(), displayedComponents: .date)
             Stepper("身高 \(Int(height)) cm", value: $height, in: 100...230)
@@ -486,7 +486,7 @@ enum SecureStore {
     private static func url(for file: String) -> URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent(file)
     }
-    static func load<T: Decodable>(_ type: T.Type, file: String, legacyKey: String?) -> T? {
+    static func load<T: Codable>(_ type: T.Type, file: String, legacyKey: String?) -> T? {
         if let url = url(for: file), let data = try? Data(contentsOf: url),
            let value = try? JSONDecoder().decode(T.self, from: data) { return value }
         if let legacyKey, let data = UserDefaults.standard.data(forKey: legacyKey),
