@@ -1,0 +1,53 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build archive (unsigned)
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -project "体脂秤.xcodeproj" \
+            -scheme "体脂秤" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "build/体脂秤.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/体脂秤.xcarchive/Products/Applications/*.app Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload "体脂秤-unsigned.ipa"
+          shasum -a 256 "体脂秤-unsigned.ipa" | tee "体脂秤-unsigned.ipa.sha256"
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -m1 'MARKETING_VERSION' "体脂秤.xcodeproj/project.pbxproj" | sed -E 's/.*= ([^;]+);/\1/')
+          TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          NOTES="未签名 IPA，需用个人签名（AltStore / SideStore / 自签证书）重签后安装。SHA-256 见附件 .sha256 文件。"
+          gh release create "$TAG" "体脂秤-unsigned.ipa" "体脂秤-unsigned.ipa.sha256" \
+            --title "体脂秤 $TAG" --notes "$NOTES" \
+          || gh release upload "$TAG" "体脂秤-unsigned.ipa" "体脂秤-unsigned.ipa.sha256" --clobber
