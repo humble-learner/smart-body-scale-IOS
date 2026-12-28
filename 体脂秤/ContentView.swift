@@ -721,6 +721,8 @@ enum HealthField: String, CaseIterable, Identifiable {
     private var lastSavedWeight = 0.0
     private var lastSavedAt: Date?
     private var lastPacketAt: Date?
+    private var stableCandidateWeight: Double?
+    private var stableSince: Date?
     private let healthStore = HKHealthStore()
     /// Per-field Apple Health switches (default on).
     @Published var healthFieldEnabled: [String: Bool] = [:] {
@@ -1060,6 +1062,25 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
     }
     
     
+    /// Only record once the on-scale weight has stayed stable
+    /// (within 0.05 kg) for at least 2 seconds with valid impedance,
+    /// so a premature "stable" packet does not save a wrong value.
+    private func updateStabilityAndMaybeFinish() {
+        guard isStable, liveWeight >= 2 else {
+            stableCandidateWeight = nil
+            stableSince = nil
+            return
+        }
+        if let candidate = stableCandidateWeight, abs(liveWeight - candidate) <= 0.05 {
+            if let stableSince, Date().timeIntervalSince(stableSince) >= 2, impedance > 0 {
+                finishMeasurement()
+            }
+        } else {
+            stableCandidateWeight = liveWeight
+            stableSince = .now
+        }
+    }
+
     private func receive(_ data: Data) {
         guard let packet = AFUPacket(data: data) else { return }
         if let lastPacketAt, Date().timeIntervalSince(lastPacketAt) > 15 {
@@ -1084,11 +1105,10 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             if packet.raw.first == 0xAC && packet.impedance > 0 {
                 impedance = packet.impedance
             }
-            
-            if packet.stable && impedance > 0 { finishMeasurement() }
+            updateStabilityAndMaybeFinish()
         case .impedance:
             impedance = packet.impedance
-            if isStable { finishMeasurement() }
+            if isStable { updateStabilityAndMaybeFinish() }
         case .history:
             if let item = packet.historyMeasurement(profile: profile, history: history) {
                 let isDuplicate = history.first.map {
