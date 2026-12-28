@@ -328,6 +328,91 @@ struct PairingView: View {
     }
 }
 
+struct HealthSyncView: View {
+    @EnvironmentObject private var scale: ScaleManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<UUID> = []
+    @State private var initialized = false
+    @State private var syncing = false
+    @State private var resultMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if scale.pendingHealthItems.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "checkmark.circle.fill").font(.largeTitle).foregroundStyle(.green)
+                        Text("已全部同步").font(.headline)
+                        Text("开启的字段没有未同步的记录。").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                } else {
+                    List {
+                        Section("未同步记录（\(scale.pendingHealthItems.count) 条）") {
+                            ForEach(scale.pendingHealthItems, id: \.measurement.id) { item in
+                                Button { toggle(item.measurement.id) } label: {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Image(systemName: selected.contains(item.measurement.id) ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(selected.contains(item.measurement.id) ? .teal : .secondary)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.measurement.date.formatted(date: .abbreviated, time: .shortened))
+                                                .foregroundStyle(.primary)
+                                            Text(item.fields.map { "\($0.title) \($0.displayValue(for: item.measurement))" }.joined(separator: " · "))
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("同步到 Apple 健康")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                if !scale.pendingHealthItems.isEmpty {
+                    ToolbarItem(placement: .bottomBar) {
+                        HStack {
+                            Button("全部同步") { sync(items: scale.pendingHealthItems) }
+                                .disabled(syncing)
+                            Spacer()
+                            if syncing { ProgressView() }
+                            Spacer()
+                            Button("同步所选（\(selected.count)）") {
+                                sync(items: scale.pendingHealthItems.filter { selected.contains($0.measurement.id) })
+                            }
+                            .disabled(syncing || selected.isEmpty)
+                        }
+                    }
+                }
+            }
+            .alert("同步结果", isPresented: Binding(get: { resultMessage != nil }, set: { if !$0 { resultMessage = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(resultMessage ?? "") }
+            .onAppear {
+                if !initialized {
+                    selected = Set(scale.pendingHealthItems.map(\.measurement.id))
+                    initialized = true
+                }
+            }
+        }
+    }
+    private func toggle(_ id: UUID) {
+        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    }
+    private func sync(items: [(measurement: BodyMeasurement, fields: [HealthField])]) {
+        guard !items.isEmpty else { return }
+        syncing = true
+        scale.syncHealth(items: items) { success in
+            syncing = false
+            selected.subtract(items.map(\.measurement.id))
+            resultMessage = success
+                ? (scale.pendingHealthItems.isEmpty ? "同步成功，已全部同步。" : "同步成功。")
+                : "同步失败，请确认已在系统设置中允许写入 Apple 健康。"
+        }
+    }
+}
+
 struct ProfileView: View {
     @EnvironmentObject private var profile: UserProfile
     @EnvironmentObject private var scale: ScaleManager
@@ -335,6 +420,7 @@ struct ProfileView: View {
     @AppStorage("afu.healthSyncEnabled") private var healthSyncEnabled = true
     @State private var showingAddMember = false
     @State private var showingDeleteAll = false
+    @State private var showingHealthSync = false
     var body: some View {
         NavigationStack { Form {
             Section("我的设备") {
@@ -356,7 +442,24 @@ struct ProfileView: View {
             }
             Section("Apple 健康") {
                 Toggle("同步到 Apple 健康", isOn: $healthSyncEnabled)
-                Button { scale.syncAllHistoryToHealth() } label: { Label("同步全部历史记录", systemImage: "heart.fill") }
+                if healthSyncEnabled {
+                    ForEach(HealthField.allCases) { field in
+                        Toggle(field.title, isOn: Binding(
+                            get: { scale.isHealthFieldEnabled(field) },
+                            set: { scale.setHealthField(field, enabled: $0) }))
+                    }
+                    Button { showingHealthSync = true } label: {
+                        HStack {
+                            Label("同步数据", systemImage: "heart.fill")
+                            Spacer()
+                            if scale.pendingHealthItems.isEmpty {
+                                Text("已全部同步").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text("\(scale.pendingHealthItems.count) 条未同步").font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
             }
             Section("说明") { Text("测量记录保存在本机；开启同步后，体重、体脂率、BMI 和肌肉量会写入 Apple 健康。体脂率为健康参考数据，不替代医疗诊断。") }
             #if DEBUG
@@ -382,6 +485,7 @@ struct ProfileView: View {
                 Button("取消", role: .cancel) {}
             } message: { Text("测量记录、家庭成员和设备配对都会被删除，无法恢复。") }
             .sheet(isPresented: $showingAddMember) { AddFamilyMemberView { profile.addMember($0) } }
+            .sheet(isPresented: $showingHealthSync) { HealthSyncView() }
         }
     }
 }
@@ -547,6 +651,49 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
     var color: Color { self == .bluetoothOff ? .red : (self == .connected || self == .measuring ? .green : .orange) }
 }
 
+enum HealthField: String, CaseIterable, Identifiable {
+    case weight, bodyFat, bmi, muscle
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .weight: return "体重"
+        case .bodyFat: return "体脂率"
+        case .bmi: return "BMI"
+        case .muscle: return "肌肉量"
+        }
+    }
+    var quantityType: HKQuantityType {
+        switch self {
+        case .weight: return HKQuantityType(.bodyMass)
+        case .bodyFat: return HKQuantityType(.bodyFatPercentage)
+        case .bmi: return HKQuantityType(.bodyMassIndex)
+        case .muscle: return HKQuantityType(.leanBodyMass)
+        }
+    }
+    func sample(for m: BodyMeasurement) -> HKQuantitySample {
+        let (unit, value): (HKUnit, Double)
+        switch self {
+        case .weight: (unit, value) = (.gramUnit(with: .kilo), m.weight)
+        case .bodyFat: (unit, value) = (.percent(), m.bodyFat / 100)
+        case .bmi: (unit, value) = (.count(), m.bmi)
+        case .muscle: (unit, value) = (.gramUnit(with: .kilo), m.muscle)
+        }
+        return HKQuantitySample(type: quantityType,
+                                quantity: HKQuantity(unit: unit, doubleValue: value),
+                                start: m.date, end: m.date,
+                                metadata: [HKMetadataKeySyncIdentifier: "\(m.id.uuidString)-\(rawValue)",
+                                           HKMetadataKeySyncVersion: 1])
+    }
+    func displayValue(for m: BodyMeasurement) -> String {
+        switch self {
+        case .weight: return String(format: "%.1f kg", m.weight)
+        case .bodyFat: return String(format: "%.1f%%", m.bodyFat)
+        case .bmi: return String(format: "%.1f", m.bmi)
+        case .muscle: return String(format: "%.1f kg", m.muscle)
+        }
+    }
+}
+
 @MainActor final class ScaleManager: NSObject, ObservableObject {
     private let serviceUUID = CBUUID(string: "0000FFB0-0000-1000-8000-00805F9B34FB")
     private let dataCharacteristicUUID = CBUUID(string: "0000FFB2-0000-1000-8000-00805F9B34FB")
@@ -575,6 +722,12 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
     private var lastSavedAt: Date?
     private var lastPacketAt: Date?
     private let healthStore = HKHealthStore()
+    /// Per-field Apple Health switches (default on).
+    @Published var healthFieldEnabled: [String: Bool] = [:] {
+        didSet { UserDefaults.standard.set(healthFieldEnabled, forKey: "afu.healthFieldEnabled") }
+    }
+    /// "measurementID|field" keys already written to Apple Health.
+    @Published var syncedHealthKeys: Set<String> = []
 
     func log(_ message: String) {
         #if DEBUG
@@ -600,7 +753,10 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
             // re-pairing so the scale is bound to a specific peripheral.
             UserDefaults.standard.set(false, forKey: "afu.hasPairedScale")
         }
-        central = CBCentralManager(delegate: self, queue: .main); loadHistory(); log("ScaleManager initialized")
+        central = CBCentralManager(delegate: self, queue: .main); loadHistory()
+        healthFieldEnabled = UserDefaults.standard.dictionary(forKey: "afu.healthFieldEnabled") as? [String: Bool] ?? [:]
+        syncedHealthKeys = Set(SecureStore.load([String].self, file: "health-sync.json") ?? [])
+        log("ScaleManager initialized")
     }
     var isConnected: Bool { activePeripheral?.state == .connected }
     func startScan() {
@@ -681,6 +837,7 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
     func clearAllData() {
         history = []; currentMeasurement = nil; debugLogs = []
         SecureStore.remove(file: "history.json", legacyKey: "afu.scale.history")
+        syncedHealthKeys = []; SecureStore.remove(file: "health-sync.json")
         unpair()
     }
     func removeHistory(at offsets: IndexSet) { history.remove(atOffsets: offsets); saveHistory() }
@@ -710,38 +867,69 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
     }
     func clearUnrecognizedWeight() { unrecognizedWeight = nil }
 
-    /// Write weight / body fat / BMI / lean mass to Apple Health.
-    /// Sync identifier = measurement id, so re-syncing replaces instead
-    /// of duplicating. No-ops until the user grants Health permission.
-    func syncToHealth(_ measurement: BodyMeasurement) {
-        guard UserDefaults.standard.object(forKey: "afu.healthSyncEnabled") as? Bool ?? true,
-              HKHealthStore.isHealthDataAvailable() else { return }
-        let types: Set<HKSampleType> = [
-            HKQuantityType(.bodyMass), HKQuantityType(.bodyFatPercentage),
-            HKQuantityType(.bodyMassIndex), HKQuantityType(.leanBodyMass)
-        ]
-        healthStore.requestAuthorization(toShare: types, read: []) { [weak self] granted, _ in
-            guard granted, let self else { return }
-            let metadata: [String: Any] = [
-                HKMetadataKeySyncIdentifier: measurement.id.uuidString,
-                HKMetadataKeySyncVersion: 1
-            ]
-            func sample(_ id: HKQuantityTypeIdentifier, _ unit: HKUnit, _ value: Double) -> HKQuantitySample {
-                HKQuantitySample(type: HKQuantityType(id),
-                                 quantity: HKQuantity(unit: unit, doubleValue: value),
-                                 start: measurement.date, end: measurement.date,
-                                 metadata: metadata)
-            }
-            let samples = [
-                sample(.bodyMass, .gramUnit(with: .kilo), measurement.weight),
-                sample(.bodyFatPercentage, .percent(), measurement.bodyFat / 100),
-                sample(.bodyMassIndex, .count(), measurement.bmi),
-                sample(.leanBodyMass, .gramUnit(with: .kilo), measurement.muscle)
-            ]
-            self.healthStore.save(samples) { _, _ in }
+    var healthSyncMasterEnabled: Bool {
+        UserDefaults.standard.object(forKey: "afu.healthSyncEnabled") as? Bool ?? true
+    }
+    func isHealthFieldEnabled(_ field: HealthField) -> Bool {
+        healthFieldEnabled[field.rawValue] ?? true
+    }
+    func setHealthField(_ field: HealthField, enabled: Bool) {
+        healthFieldEnabled[field.rawValue] = enabled
+    }
+    private func healthKey(_ m: BodyMeasurement, _ field: HealthField) -> String {
+        "\(m.id.uuidString)|\(field.rawValue)"
+    }
+    /// Enabled fields of a measurement not yet written to Apple Health.
+    func pendingHealthFields(for m: BodyMeasurement) -> [HealthField] {
+        guard healthSyncMasterEnabled else { return [] }
+        return HealthField.allCases.filter {
+            isHealthFieldEnabled($0) && !syncedHealthKeys.contains(healthKey(m, $0))
         }
     }
-    func syncAllHistoryToHealth() { history.forEach { syncToHealth($0) } }
+    /// All measurements with at least one pending enabled field.
+    var pendingHealthItems: [(measurement: BodyMeasurement, fields: [HealthField])] {
+        history.compactMap { m in
+            let fields = pendingHealthFields(for: m)
+            return fields.isEmpty ? nil : (m, fields)
+        }
+    }
+
+    /// Write the given fields of the given measurements to Apple Health.
+    /// Sync identifier per measurement+field, so re-syncing replaces
+    /// instead of duplicating. Marks keys synced only on success.
+    func syncHealth(items: [(measurement: BodyMeasurement, fields: [HealthField])],
+                    completion: @escaping (Bool) -> Void) {
+        let items = items.filter { !$0.fields.isEmpty }
+        guard !items.isEmpty else { completion(true); return }
+        guard HKHealthStore.isHealthDataAvailable() else { completion(false); return }
+        let types = Set(items.flatMap { $0.fields.map(\.quantityType) })
+        healthStore.requestAuthorization(toShare: types, read: []) { [weak self] granted, _ in
+            guard granted, let self else { completion(false); return }
+            let samples = items.flatMap { item in item.fields.map { $0.sample(for: item.measurement) } }
+            self.healthStore.save(samples) { success, _ in
+                Task { @MainActor in
+                    if success {
+                        for item in items {
+                            for field in item.fields {
+                                self.syncedHealthKeys.insert(self.healthKey(item.measurement, field))
+                            }
+                        }
+                        SecureStore.save(Array(self.syncedHealthKeys), file: "health-sync.json")
+                    }
+                    completion(success)
+                }
+            }
+        }
+    }
+    /// Auto-sync a fresh measurement's enabled, unsynced fields.
+    func syncToHealth(_ measurement: BodyMeasurement) {
+        let fields = pendingHealthFields(for: measurement)
+        guard !fields.isEmpty else { return }
+        syncHealth(items: [(measurement, fields)]) { _ in }
+    }
+    func syncAllHistoryToHealth(completion: @escaping (Bool) -> Void = { _ in }) {
+        syncHealth(items: pendingHealthItems, completion: completion)
+    }
     func assignUnrecognizedMeasurement(to member: FamilyMember) {
         guard let measurement = currentMeasurement, let index = history.firstIndex(where: { $0.id == measurement.id }) else { return }
         let updated = BodyMeasurement(id: measurement.id, date: measurement.date, weight: measurement.weight, impedance: measurement.impedance, bmi: measurement.bmi, bodyFat: measurement.bodyFat, muscle: measurement.muscle, water: measurement.water, protein: measurement.protein, boneMass: measurement.boneMass, memberID: member.id, memberName: member.name)
