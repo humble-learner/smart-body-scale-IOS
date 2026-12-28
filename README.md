@@ -40,7 +40,7 @@
 
 - **SwiftUI**：声明式 UI 框架，支持流畅的动态过渡和极简代码结构。
 - **CoreBluetooth**：通过封装的 `ScaleManager` 继承 `CBCentralManagerDelegate` 与 `CBPeripheralDelegate`，订阅 FFB0 服务的 `FFB2` 特征进行数据监听。
-- **Combine & AppStorage**：响应式状态绑定，成员与历史数据均通过 `JSONEncoder` 持久化存储在 `UserDefaults` 中。
+- **Combine**：响应式状态绑定，成员与历史等健康数据通过 `JSONEncoder` 存储在带 iOS 文件保护（加密落盘、不进备份）的 Application Support 文件中；`UserDefaults` 只保存配对状态等非敏感标记。
 
 ---
 
@@ -70,6 +70,18 @@
 4. 开启手机蓝牙，光脚站在体脂秤上使其开机，App 即可自动完成首次配对与同步。
 
 ---
+
+## 🔐 安全说明（fork 修复）
+
+- 健康数据不再明文存 `UserDefaults`，改为文件保护存储，旧数据首次启动自动迁移并删除明文副本；「我的 → 删除全部本地数据」可一键清除。
+- 自动连接只认手动配对过的那台秤（绑定 peripheral 标识），其他 `AFU-WL` 广播设备会被忽略；数据只接受 FFB0 服务的 FFB2 特征。
+- 蓝牙报文做范围校验（体重 2–300 kg、阻抗 100–3000 Ω），历史记录上限 1000 条并对历史包去重。
+- 调试日志仅 Debug 构建可见，且不记录设备标识、MAC、原始报文和体重。
+- 移除了未使用的相机/蓝牙外设权限声明，补齐 `PrivacyInfo.xcprivacy`。
+
+## 📦 构建未签名 IPA
+
+推送到 `main` 后，GitHub Actions（macos-26）会自动构建未签名 IPA 并发布到 Releases，下载后用个人签名（AltStore / SideStore / 自签证书）重签安装。
 
 ## 📄 隐私声明
 

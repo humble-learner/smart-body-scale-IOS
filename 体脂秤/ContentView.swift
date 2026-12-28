@@ -329,14 +329,15 @@ struct ProfileView: View {
     @EnvironmentObject private var scale: ScaleManager
     @AppStorage("afu.hasPairedScale") private var hasPairedScale = false
     @State private var showingAddMember = false
+    @State private var showingDeleteAll = false
     var body: some View {
         NavigationStack { Form {
             Section("我的设备") {
                 HStack { Image(systemName: "scalemass").foregroundStyle(.teal); VStack(alignment: .leading) { Text(scale.deviceName ?? "AFU Welland 体脂秤"); Text(scale.connectionState.title).font(.caption).foregroundStyle(.secondary) }; Spacer(); Circle().fill(scale.connectionState.color).frame(width: 9, height: 9) }
                 Button { scale.startScan() } label: { Label("重新连接", systemImage: "arrow.clockwise") }
-                Button(role: .destructive) { hasPairedScale = false } label: { Label("更换体脂秤", systemImage: "arrow.triangle.2.circlepath") }
+                Button(role: .destructive) { scale.unpair(); hasPairedScale = false } label: { Label("更换体脂秤", systemImage: "arrow.triangle.2.circlepath") }
             }
-            Section("个人资料") { Picker("性别", selection: $profile.sex) { Text("女").tag(Sex.female); Text("男").tag(Sex.male) }; DatePicker("出生日期", selection: $profile.birthDate, displayedComponents: .date); Stepper("身高 \(Int(profile.height)) cm", value: $profile.height, in: 100...230) }
+            Section("个人资料") { Picker("性别", selection: $profile.sex) { Text("女").tag(Sex.female); Text("男").tag(Sex.male) }; DatePicker("出生日期", selection: $profile.birthDate, in: ...Date(), displayedComponents: .date); Stepper("身高 \(Int(profile.height)) cm", value: $profile.height, in: 100...230) }
             Section {
                 ForEach(profile.members) { member in
                     HStack { Image(systemName: "person.crop.circle").foregroundStyle(.teal); Text(member.name); Spacer(); Text(member.sex == .female ? "女" : "男").font(.caption).foregroundStyle(.secondary) }
@@ -349,6 +350,7 @@ struct ProfileView: View {
                 Text("测量完成后会按成员近期体重和参考体重自动归属记录。")
             }
             Section("说明") { Text("所有测量记录仅保存在本机。体脂率为健康参考数据，不替代医疗诊断。") }
+            #if DEBUG
             Section("调试日志") {
                 Button("清空日志", role: .destructive) { scale.clearDebugLogs() }
                 if scale.debugLogs.isEmpty {
@@ -361,7 +363,15 @@ struct ProfileView: View {
                     }
                 }
             }
+            #endif
+            Section("数据") {
+                Button("删除全部本地数据", role: .destructive) { showingDeleteAll = true }
+            }
         }.navigationTitle("我的资料")
+            .confirmationDialog("删除全部本地数据？", isPresented: $showingDeleteAll, titleVisibility: .visible) {
+                Button("删除", role: .destructive) { profile.clearAll(); scale.clearAllData(); hasPairedScale = false }
+                Button("取消", role: .cancel) {}
+            } message: { Text("测量记录、家庭成员和设备配对都会被删除，无法恢复。") }
             .sheet(isPresented: $showingAddMember) { AddFamilyMemberView { profile.addMember($0) } }
         }
     }
@@ -382,8 +392,9 @@ struct AddFamilyMemberView: View {
     var body: some View {
         NavigationStack { Form {
             TextField("称呼", text: $name)
+                .onChange(of: name) { if name.count > 32 { name = String(name.prefix(32)) } }
             Picker("性别", selection: $sex) { Text("女").tag(Sex.female); Text("男").tag(Sex.male) }
-            DatePicker("出生日期", selection: $birthDate, displayedComponents: .date)
+            DatePicker("出生日期", selection: $birthDate, in: ...Date(), displayedComponents: .date)
             Stepper("身高 \(Int(height)) cm", value: $height, in: 100...230)
         }
         .navigationTitle("添加成员")
@@ -408,19 +419,43 @@ struct FamilyMember: Identifiable, Codable {
     var birthDate: Date
     var referenceWeight: Double
     init(id: UUID = UUID(), name: String, sex: Sex, height: Double, birthDate: Date, referenceWeight: Double) { self.id = id; self.name = name; self.sex = sex; self.height = height; self.birthDate = birthDate; self.referenceWeight = referenceWeight }
-    var age: Int { Calendar.current.dateComponents([.year], from: birthDate, to: .now).year ?? 28 }
+    var age: Int { min(max(Calendar.current.dateComponents([.year], from: birthDate, to: .now).year ?? 28, 0), 120) }
 }
 
+private struct PrimaryProfile: Codable { var sex: Sex; var height: Double; var birthDate: Date }
+
 @MainActor final class UserProfile: ObservableObject {
-    @Published var sex: Sex = .female
-    @Published var height: Double = 165
-    @Published var birthDate = Calendar.current.date(byAdding: .year, value: -28, to: .now) ?? .now
+    @Published var sex: Sex = .female { didSet { savePrimary() } }
+    @Published var height: Double = 165 { didSet { savePrimary() } }
+    @Published var birthDate = Calendar.current.date(byAdding: .year, value: -28, to: .now) ?? .now { didSet { savePrimary() } }
     @Published var members: [FamilyMember] = []
-    var age: Int { Calendar.current.dateComponents([.year], from: birthDate, to: .now).year ?? 28 }
+    var age: Int { min(max(Calendar.current.dateComponents([.year], from: birthDate, to: .now).year ?? 28, 0), 120) }
     private let primaryID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
-    init() { if let data = UserDefaults.standard.data(forKey: "afu.family.members"), let saved = try? JSONDecoder().decode([FamilyMember].self, from: data) { members = saved } }
+    init() {
+        if let saved = SecureStore.load([FamilyMember].self, file: "members.json", legacyKey: "afu.family.members") { members = Array(saved.prefix(20)) }
+        if let primary = SecureStore.load(PrimaryProfile.self, file: "primary-profile.json", legacyKey: nil) {
+            sex = primary.sex; height = min(max(primary.height, 100), 230); birthDate = min(primary.birthDate, .now)
+        }
+    }
     var primaryMember: FamilyMember { FamilyMember(id: primaryID, name: "本人", sex: sex, height: height, birthDate: birthDate, referenceWeight: 60) }
-    func addMember(_ member: FamilyMember) { members.append(member); saveMembers() }
+    func addMember(_ member: FamilyMember) {
+        guard members.count < 20 else { return }
+        var member = member
+        member.name = String(member.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        if member.name.isEmpty { member.name = "家庭成员" }
+        member.height = min(max(member.height, 100), 230)
+        member.birthDate = min(member.birthDate, .now)
+        members.append(member); saveMembers()
+    }
+    func clearAll() {
+        members = []; sex = .female; height = 165
+        birthDate = Calendar.current.date(byAdding: .year, value: -28, to: .now) ?? .now
+        SecureStore.remove(file: "members.json", legacyKey: "afu.family.members")
+        SecureStore.remove(file: "primary-profile.json", legacyKey: nil)
+    }
+    private func savePrimary() {
+        SecureStore.save(PrimaryProfile(sex: sex, height: height, birthDate: birthDate), file: "primary-profile.json")
+    }
     func removeMembers(at offsets: IndexSet) { members.remove(atOffsets: offsets); saveMembers() }
     func matchedMember(for weight: Double, history: [BodyMeasurement]) -> FamilyMember {
         let candidates = [primaryMember] + members
@@ -440,7 +475,42 @@ struct FamilyMember: Identifiable, Codable {
         }.min() ?? 0
         return smallestDifference > 7
     }
-    private func saveMembers() { if let data = try? JSONEncoder().encode(members) { UserDefaults.standard.set(data, forKey: "afu.family.members") } }
+    private func saveMembers() { SecureStore.save(members, file: "members.json") }
+}
+
+/// Health-related data lives in Application Support with iOS file protection
+/// (encrypted at rest until first unlock) and is excluded from backups,
+/// instead of plaintext UserDefaults. Legacy UserDefaults data is migrated
+/// once and then removed.
+enum SecureStore {
+    private static func url(for file: String) -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent(file)
+    }
+    static func load<T: Decodable>(_ type: T.Type, file: String, legacyKey: String?) -> T? {
+        if let url = url(for: file), let data = try? Data(contentsOf: url),
+           let value = try? JSONDecoder().decode(T.self, from: data) { return value }
+        if let legacyKey, let data = UserDefaults.standard.data(forKey: legacyKey),
+           let value = try? JSONDecoder().decode(T.self, from: data) {
+            save(value, file: file)
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            return value
+        }
+        return nil
+    }
+    static func save<T: Encodable>(_ value: T, file: String) {
+        guard let url = url(for: file), let data = try? JSONEncoder().encode(value) else { return }
+        let directory = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        var protectedURL = url
+        var values = URLResourceValues(); values.isExcludedFromBackup = true
+        try? protectedURL.setResourceValues(values)
+    }
+    static func remove(file: String, legacyKey: String?) {
+        if let url = url(for: file) { try? FileManager.default.removeItem(at: url) }
+        if let legacyKey { UserDefaults.standard.removeObject(forKey: legacyKey) }
+    }
 }
 
 struct BodyMeasurement: Identifiable, Codable {
@@ -470,6 +540,12 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
 
 @MainActor final class ScaleManager: NSObject, ObservableObject {
     private let serviceUUID = CBUUID(string: "0000FFB0-0000-1000-8000-00805F9B34FB")
+    private let dataCharacteristicUUID = CBUUID(string: "0000FFB2-0000-1000-8000-00805F9B34FB")
+    private var scanTimeout: DispatchWorkItem?
+    private var pairedPeripheralID: String? {
+        get { UserDefaults.standard.string(forKey: "afu.pairedPeripheralID") }
+        set { UserDefaults.standard.set(newValue, forKey: "afu.pairedPeripheralID") }
+    }
     private var central: CBCentralManager!
     private var activePeripheral: CBPeripheral?
     weak var profile: UserProfile?
@@ -488,6 +564,7 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
     private var hasSavedMeasurement = false
 
     func log(_ message: String) {
+        #if DEBUG
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
         let timestamp = formatter.string(from: Date())
@@ -496,13 +573,22 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
             debugLogs.removeLast()
         }
         print("[ScaleManager] \(message)")
+        #endif
     }
     
     func clearDebugLogs() {
         debugLogs = []
     }
 
-    override init() { super.init(); central = CBCentralManager(delegate: self, queue: .main); loadHistory(); log("ScaleManager initialized") }
+    override init() {
+        super.init()
+        if UserDefaults.standard.bool(forKey: "afu.hasPairedScale"), pairedPeripheralID == nil {
+            // Older versions paired with any AFU-WL device; require one manual
+            // re-pairing so the scale is bound to a specific peripheral.
+            UserDefaults.standard.set(false, forKey: "afu.hasPairedScale")
+        }
+        central = CBCentralManager(delegate: self, queue: .main); loadHistory(); log("ScaleManager initialized")
+    }
     func startScan() {
         discoveredDevices = []
         isScanning = true
@@ -516,11 +602,34 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
         }
         connectionState = .scanning
         central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        scanTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.isScanning else { return }
+            self.central.stopScan(); self.isScanning = false
+            if self.connectionState == .scanning { self.connectionState = .idle }
+        }
+        scanTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
     }
-    func connect(_ device: DiscoveredScale) { central.stopScan(); isScanning = false; connectionState = .connecting; activePeripheral = device.peripheral; central.connect(device.peripheral) }
+    func connect(_ device: DiscoveredScale, isManual: Bool = true) {
+        central.stopScan(); scanTimeout?.cancel(); isScanning = false
+        if isManual { pairedPeripheralID = device.peripheral.identifier.uuidString }
+        connectionState = .connecting; activePeripheral = device.peripheral; central.connect(device.peripheral)
+    }
+    func unpair() {
+        if let activePeripheral { central.cancelPeripheralConnection(activePeripheral) }
+        activePeripheral = nil; pairedPeripheralID = nil; deviceName = nil
+        discoveredDevices = []; connectionState = .idle
+        UserDefaults.standard.set(false, forKey: "afu.hasPairedScale")
+    }
+    func clearAllData() {
+        history = []; currentMeasurement = nil; debugLogs = []
+        SecureStore.remove(file: "history.json", legacyKey: "afu.scale.history")
+        unpair()
+    }
     func removeHistory(at offsets: IndexSet) { history.remove(atOffsets: offsets); saveHistory() }
     private func finishMeasurement() {
-        guard liveWeight > 0, let profile else { return }
+        guard (2...300).contains(liveWeight), impedance == 0 || (100...3000).contains(impedance), let profile else { return }
         guard !hasSavedMeasurement else { return }
         hasSavedMeasurement = true
         let isNewMember = profile.shouldSuggestNewMember(for: liveWeight, history: history)
@@ -528,9 +637,10 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
         let measurement = BodyAlgorithm.measure(weight: liveWeight, impedance: impedance, member: member)
         currentMeasurement = measurement
         history.insert(measurement, at: 0)
+        if history.count > 1000 { history.removeLast(history.count - 1000) }
         if isNewMember && unrecognizedWeight == nil { unrecognizedWeight = liveWeight }
         saveHistory()
-        log("[BLE] Stored stable measurement: weight=\(liveWeight) kg, impedance=\(impedance) Ohm")
+        log("[BLE] Stored stable measurement")
     }
     func clearUnrecognizedWeight() { unrecognizedWeight = nil }
     func assignUnrecognizedMeasurement(to member: FamilyMember) {
@@ -538,8 +648,12 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
         let updated = BodyMeasurement(id: measurement.id, date: measurement.date, weight: measurement.weight, impedance: measurement.impedance, bmi: measurement.bmi, bodyFat: measurement.bodyFat, muscle: measurement.muscle, water: measurement.water, protein: measurement.protein, boneMass: measurement.boneMass, memberID: member.id, memberName: member.name)
         currentMeasurement = updated; history[index] = updated; saveHistory()
     }
-    private func saveHistory() { if let data = try? JSONEncoder().encode(history) { UserDefaults.standard.set(data, forKey: "afu.scale.history") } }
-    private func loadHistory() { if let data = UserDefaults.standard.data(forKey: "afu.scale.history"), let saved = try? JSONDecoder().decode([BodyMeasurement].self, from: data) { history = saved } }
+    private func saveHistory() { SecureStore.save(history, file: "history.json") }
+    private func loadHistory() {
+        if let saved = SecureStore.load([BodyMeasurement].self, file: "history.json", legacyKey: "afu.scale.history") {
+            history = Array(saved.prefix(1000))
+        }
+    }
 }
 
 extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
@@ -564,45 +678,38 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
         let isAFU = Self.isAFUAdvertisement(manufacturerData)
         let matchesPrefix = name.uppercased().hasPrefix("AFU-WL")
         
-        log("[BLE] Discovered: \(name) (\(peripheral.identifier.uuidString)), RSSI: \(RSSI), matches: \(matchesPrefix), isAFU: \(isAFU)")
-        
         guard matchesPrefix, isAFU else { return }
-        
-        let discoveredMac = Self.macAddress(from: manufacturerData)
-        log("[BLE] Discovered scale MAC: \(discoveredMac ?? "nil")")
-        
-        // QR Scanner auto-connection removed
-        
         if UserDefaults.standard.bool(forKey: "afu.hasPairedScale") {
-            log("[BLE] Auto-connecting to paired scale: \(name)")
-            connect(DiscoveredScale(peripheral: peripheral, name: name, identifier: peripheral.identifier.uuidString, rssi: RSSI.intValue))
+            // Only the manually paired scale may auto-connect; any other
+            // AFU-WL advertiser is ignored.
+            guard pairedPeripheralID == peripheral.identifier.uuidString else { return }
+            connect(DiscoveredScale(peripheral: peripheral, name: name, identifier: peripheral.identifier.uuidString, rssi: RSSI.intValue), isManual: false)
             return
         }
-        
-        if !discoveredDevices.contains(where: { $0.id == peripheral.identifier }) {
-            log("[BLE] Adding device to list: \(name)")
+        if discoveredDevices.count < 20, !discoveredDevices.contains(where: { $0.id == peripheral.identifier }) {
             discoveredDevices.append(DiscoveredScale(peripheral: peripheral, name: name, identifier: peripheral.identifier.uuidString, rssi: RSSI.intValue))
         }
     }
     
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        log("[BLE] Connected to: \(peripheral.name ?? "nil") (\(peripheral.identifier.uuidString))")
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         deviceName = peripheral.name
-        UserDefaults.standard.set(true, forKey: "afu.hasPairedScale")
+        if pairedPeripheralID == peripheral.identifier.uuidString {
+            UserDefaults.standard.set(true, forKey: "afu.hasPairedScale")
+        }
         connectionState = .connected
         peripheral.delegate = self
-        // targetMacAddress reset removed
         log("[BLE] Discovering services for: \(serviceUUID)")
         peripheral.discoverServices([serviceUUID])
     }
     
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        log("[BLE] Failed to connect to \(peripheral.name ?? "nil"), error: \(String(describing: error))")
+        log("[BLE] Failed to connect")
         connectionState = .idle
     }
     
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        log("[BLE] Disconnected from: \(peripheral.name ?? "nil"), error: \(String(describing: error))")
+        log("[BLE] Disconnected")
         connectionState = .idle
         activePeripheral = nil
         liveWeight = 0.0
@@ -625,10 +732,8 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             log("[BLE] No services discovered")
             return
         }
-        log("[BLE] Discovered \(services.count) services: \(services.map { $0.uuid.uuidString })")
-        services.forEach { service in
-            log("[BLE] Discovering characteristics for service: \(service.uuid)")
-            peripheral.discoverCharacteristics(nil, for: service)
+        services.filter { $0.uuid == serviceUUID }.forEach { service in
+            peripheral.discoverCharacteristics([dataCharacteristicUUID], for: service)
         }
     }
     
@@ -641,10 +746,7 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             log("[BLE] No characteristics discovered for service: \(service.uuid)")
             return
         }
-        log("[BLE] Discovered \(characteristics.count) characteristics for service \(service.uuid): \(characteristics.map { "\($0.uuid.uuidString) (prop: \($0.properties.rawValue))" })")
-        
-        characteristics.filter { $0.properties.contains(.notify) || $0.properties.contains(.indicate) }.forEach { characteristic in
-            log("[BLE] Subscribing to notifications for characteristic: \(characteristic.uuid)")
+        characteristics.filter { $0.uuid == dataCharacteristicUUID && ($0.properties.contains(.notify) || $0.properties.contains(.indicate)) }.forEach { characteristic in
             peripheral.setNotifyValue(true, for: characteristic)
         }
     }
@@ -654,13 +756,9 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             log("[BLE] Error updating value for characteristic \(characteristic.uuid): \(error.localizedDescription)")
             return
         }
-        guard let data = characteristic.value else {
-            log("[BLE] Characteristic \(characteristic.uuid) value is empty")
-            return
-        }
-        let hexString = data.map { String(format: "%02hhX", $0) }.joined(separator: " ")
-        log("[BLE] Received raw data on \(characteristic.uuid): [\(hexString)] (\(data.count) bytes)")
-        
+        guard characteristic.uuid == dataCharacteristicUUID,
+              peripheral.identifier == activePeripheral?.identifier,
+              let data = characteristic.value else { return }
         receive(data)
     }
     
@@ -669,27 +767,16 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
         return data[0] == 0xAC
     }
     
-    private static func macAddress(from manufacturerData: Data?) -> String? {
-        guard let manufacturerData, manufacturerData.count >= 7, manufacturerData[0] == 0xAC else { return nil }
-        let macBytes = manufacturerData[1...6]
-        return macBytes.map { String(format: "%02X", $0) }.joined(separator: ":")
-    }
     
     private func receive(_ data: Data) {
-        guard let packet = AFUPacket(data: data) else {
-            let hexString = data.map { String(format: "%02hhX", $0) }.joined(separator: " ")
-            log("[BLE] Failed to parse raw data packet: [\(hexString)]")
-            return
-        }
-        log("[BLE] Successfully parsed packet of type: \(packet.type)")
+        guard let packet = AFUPacket(data: data) else { return }
         switch packet.type {
         case .weight:
             liveWeight = packet.weight
             isStable = packet.stable
             isMeasuring = !packet.stable
             connectionState = packet.stable ? .connected : .measuring
-            log("[BLE] Weight packet - liveWeight: \(liveWeight), stable: \(isStable)")
-            
+
             if liveWeight < 1.0 || isMeasuring {
                 hasSavedMeasurement = false
             }
@@ -700,21 +787,23 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             // Extract impedance from the same D5 packet if present
             if packet.raw.first == 0xAC && packet.impedance > 0 {
                 impedance = packet.impedance
-                log("[BLE] Extracted impedance from weight packet: \(impedance)")
             }
             
             if packet.stable && impedance > 0 { finishMeasurement() }
         case .impedance:
             impedance = packet.impedance
-            log("[BLE] Impedance packet - impedance: \(impedance)")
             if isStable { finishMeasurement() }
         case .history:
             if let item = packet.historyMeasurement(profile: profile, history: history) {
-                history.insert(item, at: 0)
-                saveHistory()
-                log("[BLE] History packet - added measurement: \(item)")
-            } else {
-                log("[BLE] History packet - failed to build history measurement")
+                let isDuplicate = history.first.map {
+                    $0.weight == item.weight && $0.impedance == item.impedance
+                        && item.date.timeIntervalSince($0.date) < 300
+                } ?? false
+                if !isDuplicate {
+                    history.insert(item, at: 0)
+                    if history.count > 1000 { history.removeLast(history.count - 1000) }
+                    saveHistory()
+                }
             }
         case .settings:
             log("[BLE] Settings packet - ignored")
@@ -775,9 +864,11 @@ struct AFUPacket {
             guard raw.count >= 6, raw[3] >= 0x68 else { return 0.0 }
             let base = UInt32(raw[3] - 0x68)
             let rawVal = (base << 16) | (UInt32(raw[4]) << 8) | UInt32(raw[5])
-            return Double(rawVal) / 1000.0
+            let kg = Double(rawVal) / 1000.0
+            return kg <= 300 ? kg : 0
         } else {
-            return Double(payload32 & 0x0003_FFFF) / 1000.0
+            let kg = Double(payload32 & 0x0003_FFFF) / 1000.0
+            return kg <= 300 ? kg : 0
         }
     }
     
@@ -786,24 +877,27 @@ struct AFUPacket {
             if raw.count >= 10 && raw[18] == 0xD5 {
                 // In D5 weight packet, impedance is at index 8 and 9 (Big Endian)
                 let adc = Double(UInt16(raw[9]) | UInt16(raw[8]) << 8)
-                return adc >= 1500 ? adc * 0.88 : adc
+                let ohm = adc >= 1500 ? adc * 0.88 : adc
+            return (100...3000).contains(ohm) ? ohm : 0
             } else {
                 // In D6 impedance packet, it's at index 2 and 3 (Little Endian)
                 guard raw.count >= 4 else { return 0 }
                 let adc = Double(UInt16(raw[2]) | UInt16(raw[3]) << 8)
-                return adc >= 1500 ? adc * 0.88 : adc
+                let ohm = adc >= 1500 ? adc * 0.88 : adc
+            return (100...3000).contains(ohm) ? ohm : 0
             }
         } else {
             guard raw.count >= 3 else { return 0 }
             let adc = Double(UInt16(raw[1]) | UInt16(raw[2]) << 8)
-            return adc >= 1500 ? adc * 0.88 : adc
+            let ohm = adc >= 1500 ? adc * 0.88 : adc
+            return (100...3000).contains(ohm) ? ohm : 0
         }
     }
     
     @MainActor func historyMeasurement(profile: UserProfile?, history: [BodyMeasurement]) -> BodyMeasurement? {
         guard let profile else { return nil }
         let kg = weight
-        guard kg > 0 else { return nil }
+        guard (2...300).contains(kg) else { return nil }
         let member = profile.matchedMember(for: kg, history: history)
         
         let imp: Double
@@ -812,13 +906,14 @@ struct AFUPacket {
         } else {
             imp = raw.count >= 7 ? Double(UInt16(raw[5]) | UInt16(raw[6]) << 8) : 0
         }
-        return BodyAlgorithm.measure(weight: kg, impedance: imp, member: member)
+        return BodyAlgorithm.measure(weight: kg, impedance: (100...3000).contains(imp) ? imp : 0, member: member)
     }
 }
 
 @MainActor enum BodyAlgorithm {
     static func measure(weight: Double, impedance: Double, member: FamilyMember) -> BodyMeasurement {
-        let heightM = member.height / 100
+        let weight = min(max(weight, 2), 300)
+        let heightM = min(max(member.height, 100), 230) / 100
         let bmi = weight / (heightM * heightM)
         let sexOffset = member.sex == .male ? -10.8 : 0.0
         let fallback = 1.20 * bmi + 0.23 * Double(member.age) + sexOffset - 5.4
