@@ -755,7 +755,7 @@ enum HealthField: String, CaseIterable, Identifiable {
         }
         central = CBCentralManager(delegate: self, queue: .main); loadHistory()
         healthFieldEnabled = UserDefaults.standard.dictionary(forKey: "afu.healthFieldEnabled") as? [String: Bool] ?? [:]
-        syncedHealthKeys = Set(SecureStore.load([String].self, file: "health-sync.json") ?? [])
+        syncedHealthKeys = Set(SecureStore.load([String].self, file: "health-sync.json", legacyKey: nil) ?? [])
         log("ScaleManager initialized")
     }
     var isConnected: Bool { activePeripheral?.state == .connected }
@@ -837,7 +837,7 @@ enum HealthField: String, CaseIterable, Identifiable {
     func clearAllData() {
         history = []; currentMeasurement = nil; debugLogs = []
         SecureStore.remove(file: "history.json", legacyKey: "afu.scale.history")
-        syncedHealthKeys = []; SecureStore.remove(file: "health-sync.json")
+        syncedHealthKeys = []; SecureStore.remove(file: "health-sync.json", legacyKey: nil)
         unpair()
     }
     func removeHistory(at offsets: IndexSet) { history.remove(atOffsets: offsets); saveHistory() }
@@ -902,7 +902,7 @@ enum HealthField: String, CaseIterable, Identifiable {
         let items = items.filter { !$0.fields.isEmpty }
         guard !items.isEmpty else { completion(true); return }
         guard HKHealthStore.isHealthDataAvailable() else { completion(false); return }
-        let types = Set(items.flatMap { $0.fields.map(\.quantityType) })
+        let types: Set<HKSampleType> = Set(items.flatMap { $0.fields.map { $0.quantityType as HKSampleType } })
         healthStore.requestAuthorization(toShare: types, read: []) { [weak self] granted, _ in
             guard granted, let self else { completion(false); return }
             let samples = items.flatMap { item in item.fields.map { $0.sample(for: item.measurement) } }
