@@ -598,7 +598,7 @@ enum ConnectionState: Equatable { case bluetoothOff, idle, scanning, connecting,
         // UI back to "searching" even though data is flowing.
         if let activePeripheral, activePeripheral.state == .connected || activePeripheral.state == .connecting {
             isScanning = false
-            connectionState = isMeasuring ? .measuring : .connected
+            connectionState = activePeripheral.state == .connecting ? .connecting : (isMeasuring ? .measuring : .connected)
             return
         }
         if isScanning { return }
