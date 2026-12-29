@@ -102,7 +102,7 @@ struct DashboardView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { scale.startScan() } label: {
+                    Button { scale.startScan(manual: true) } label: {
                         Image(systemName: "antenna.radiowaves.left.and.right")
                     }
                 }
@@ -314,7 +314,7 @@ struct PairingView: View {
                     .listRowBackground(Color.clear)
                 }
                 
-                Section { Button { scale.startScan() } label: { Label(scale.isScanning ? "正在搜索体脂秤…" : "重新搜索", systemImage: "magnifyingglass") } } footer: { Text("仅显示名称以 AFU-WL 开头、且符合协议特征的设备。") }
+                Section { Button { scale.startScan(manual: true) } label: { Label(scale.isScanning ? "正在搜索体脂秤…" : "重新搜索", systemImage: "magnifyingglass") } } footer: { Text("仅显示名称以 AFU-WL 开头、且符合协议特征的设备。") }
                 if !scale.discoveredDevices.isEmpty { Section("发现的设备") { ForEach(scale.discoveredDevices) { d in Button { scale.connect(d) } label: { HStack { VStack(alignment: .leading) { Text(d.name); Text(d.identifier).font(.caption).foregroundStyle(.secondary) }; Spacer(); Text("\(d.rssi) dBm").font(.caption) } } } } }
             }
             .navigationTitle("设备配对")
@@ -698,6 +698,12 @@ enum HealthField: String, CaseIterable, Identifiable {
     private let serviceUUID = CBUUID(string: "0000FFB0-0000-1000-8000-00805F9B34FB")
     private let dataCharacteristicUUID = CBUUID(string: "0000FFB2-0000-1000-8000-00805F9B34FB")
     private var scanTimeout: DispatchWorkItem?
+    /// Automatic connection attempts are capped so a scale that stays
+    /// unreachable is not chased forever; manual reconnect resets this.
+    private var autoConnectAttempts = 0
+    private let maxAutoConnectAttempts = 3
+    private var lastConnectFailureAt: Date?
+    private var suppressAutoReconnect = false
     private var pairedPeripheralID: String? {
         get { UserDefaults.standard.string(forKey: "afu.pairedPeripheralID") }
         set { UserDefaults.standard.set(newValue, forKey: "afu.pairedPeripheralID") }
@@ -763,7 +769,19 @@ enum HealthField: String, CaseIterable, Identifiable {
         log("ScaleManager initialized")
     }
     var isConnected: Bool { activePeripheral?.state == .connected }
-    func startScan() {
+    func startScan(manual: Bool = false) {
+        if manual {
+            autoConnectAttempts = 0
+            suppressAutoReconnect = false
+        } else if let lastConnectFailureAt, Date().timeIntervalSince(lastConnectFailureAt) > 600 {
+            // Long time since the last failure: allow a fresh round.
+            autoConnectAttempts = 0
+        }
+        guard manual || autoConnectAttempts < maxAutoConnectAttempts else {
+            isScanning = false
+            if !isConnected { connectionState = .idle }
+            return
+        }
         // Already connected (or connecting): scanning again would flip the
         // UI back to "searching" even though data is flowing.
         if let activePeripheral, activePeripheral.state == .connected || activePeripheral.state == .connecting {
@@ -792,10 +810,12 @@ enum HealthField: String, CaseIterable, Identifiable {
             connected.delegate = self
             deviceName = connected.name
             isScanning = false
+            autoConnectAttempts = 0
             connectionState = .connected
             connected.discoverServices([serviceUUID])
             return
         }
+        autoConnectAttempts += 1
         connectionState = .scanning
         central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         // Also ask iOS to connect to the known paired scale directly;
@@ -811,20 +831,31 @@ enum HealthField: String, CaseIterable, Identifiable {
             self.central.stopScan(); self.isScanning = false
             if self.isConnected {
                 self.connectionState = self.isMeasuring ? .measuring : .connected
-            } else if self.connectionState == .scanning {
+            } else {
+                // Give up this attempt instead of leaving a pending
+                // connection hanging indefinitely.
+                self.lastConnectFailureAt = .now
+                if let pending = self.activePeripheral, pending.state == .connecting {
+                    self.suppressAutoReconnect = true
+                    self.central.cancelPeripheralConnection(pending)
+                    self.activePeripheral = nil
+                }
                 self.connectionState = .idle
+                self.log("[BLE] Connection attempt timed out (\(self.autoConnectAttempts)/\(self.maxAutoConnectAttempts))")
             }
         }
         scanTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
     }
     func reconnect() {
+        autoConnectAttempts = 0
+        suppressAutoReconnect = false
         if let activePeripheral, activePeripheral.state == .connected || activePeripheral.state == .connecting {
             // didDisconnectPeripheral restarts the scan for a paired scale.
             connectionState = .scanning
             central.cancelPeripheralConnection(activePeripheral)
         } else {
-            startScan()
+            startScan(manual: true)
         }
     }
     func connect(_ device: DiscoveredScale, isManual: Bool = true) {
@@ -991,6 +1022,7 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             UserDefaults.standard.set(true, forKey: "afu.hasPairedScale")
         }
         connectionState = .connected
+        autoConnectAttempts = 0
         peripheral.delegate = self
         log("[BLE] Discovering services for: \(serviceUUID)")
         peripheral.discoverServices([serviceUUID])
@@ -1000,6 +1032,7 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
         guard peripheral.identifier == activePeripheral?.identifier else { return }
         log("[BLE] Failed to connect")
         activePeripheral = nil
+        lastConnectFailureAt = .now
         connectionState = .idle
     }
     
@@ -1017,9 +1050,15 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
         if stableCandidateWeight == nil { isStable = false }
         isMeasuring = false
         hasSavedMeasurement = false
-        if UserDefaults.standard.bool(forKey: "afu.hasPairedScale") {
+        if suppressAutoReconnect {
+            suppressAutoReconnect = false
+        } else if UserDefaults.standard.bool(forKey: "afu.hasPairedScale"),
+                  autoConnectAttempts < maxAutoConnectAttempts {
             log("[BLE] Restarting scan after disconnection...")
             startScan()
+        } else if UserDefaults.standard.bool(forKey: "afu.hasPairedScale") {
+            lastConnectFailureAt = .now
+            log("[BLE] Giving up auto-reconnect; manual reconnect required")
         }
     }
     
