@@ -424,12 +424,12 @@ struct ProfileView: View {
     var body: some View {
         NavigationStack { Form {
             Section("我的设备") {
-                Button { scale.reconnect() } label: {
+                Button { scale.connectIfNeeded() } label: {
                     HStack {
                         Image(systemName: "scalemass").foregroundStyle(.teal)
                         VStack(alignment: .leading) {
                             Text(scale.deviceName ?? "AFU Welland 体脂秤").foregroundStyle(.primary)
-                            Text(scale.isConnected ? scale.connectionState.title : "\(scale.connectionState.title) · 点击连接")
+                            Text(scale.connectionState == .idle ? "未连接 · 点击连接" : scale.connectionState.title)
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -718,6 +718,7 @@ enum HealthField: String, CaseIterable, Identifiable {
     private var suppressAutoReconnect = false
     private var connectAttemptID = 0
     private var pendingManualScan = false
+    private var pendingManualReconnect = false
     private var pairedPeripheralID: String? {
         get { UserDefaults.standard.string(forKey: "afu.pairedPeripheralID") }
         set { UserDefaults.standard.set(newValue, forKey: "afu.pairedPeripheralID") }
@@ -884,16 +885,24 @@ enum HealthField: String, CaseIterable, Identifiable {
         scanTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
     }
+    /// Tap-to-connect: only starts when not already connected/connecting,
+    /// so tapping during "正在连接" does not cancel the attempt.
+    func connectIfNeeded() {
+        guard !isConnected, activePeripheral?.state != .connecting else { return }
+        startScan(manual: true, scanDevices: false)
+    }
     func reconnect() {
         autoConnectAttempts = 0
         suppressAutoReconnect = false
         if let activePeripheral, activePeripheral.state == .connected || activePeripheral.state == .connecting {
+            // Wait for didDisconnect before reconnecting; connecting
+            // immediately lets the old disconnect callback kill the
+            // new attempt.
+            pendingManualReconnect = true
             connectionState = .connecting
             central.cancelPeripheralConnection(activePeripheral)
-            self.activePeripheral = nil
-            startScan(manual: true, scanDevices: false)
         } else {
-            startScan(manual: true)
+            startScan(manual: true, scanDevices: false)
         }
     }
     func connect(_ device: DiscoveredScale, isManual: Bool = true) {
@@ -1093,6 +1102,10 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
         // No automatic scanning/reconnect after a disconnect; the user
         // reconnects manually, or foregrounding retries a direct connect.
         suppressAutoReconnect = false
+        if pendingManualReconnect {
+            pendingManualReconnect = false
+            startScan(manual: true, scanDevices: false)
+        }
     }
     
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
