@@ -424,7 +424,19 @@ struct ProfileView: View {
     var body: some View {
         NavigationStack { Form {
             Section("我的设备") {
-                HStack { Image(systemName: "scalemass").foregroundStyle(.teal); VStack(alignment: .leading) { Text(scale.deviceName ?? "AFU Welland 体脂秤"); Text(scale.connectionState.title).font(.caption).foregroundStyle(.secondary) }; Spacer(); Circle().fill(scale.connectionState.color).frame(width: 9, height: 9) }
+                Button { scale.reconnect() } label: {
+                    HStack {
+                        Image(systemName: "scalemass").foregroundStyle(.teal)
+                        VStack(alignment: .leading) {
+                            Text(scale.deviceName ?? "AFU Welland 体脂秤").foregroundStyle(.primary)
+                            Text(scale.isConnected ? scale.connectionState.title : "\(scale.connectionState.title) · 点击连接")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Circle().fill(scale.connectionState.color).frame(width: 9, height: 9)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                    }
+                }
                 Button { scale.reconnect() } label: { Label("重新连接", systemImage: "arrow.clockwise") }
                 Button(role: .destructive) { scale.unpair(); hasPairedScale = false } label: { Label("更换体脂秤", systemImage: "arrow.triangle.2.circlepath") }
             }
