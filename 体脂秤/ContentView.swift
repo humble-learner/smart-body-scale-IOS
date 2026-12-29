@@ -417,7 +417,7 @@ struct ProfileView: View {
     @EnvironmentObject private var profile: UserProfile
     @EnvironmentObject private var scale: ScaleManager
     @AppStorage("afu.hasPairedScale") private var hasPairedScale = false
-    @AppStorage("afu.healthSyncEnabled") private var healthSyncEnabled = true
+    @AppStorage("afu.healthSyncEnabled.v2") private var healthSyncEnabled = false
     @State private var showingAddMember = false
     @State private var showingDeleteAll = false
     @State private var showingHealthSync = false
@@ -473,7 +473,7 @@ struct ProfileView: View {
                     }
                 }
             }
-            Section("说明") { Text("测量记录保存在本机；开启同步后，体重、体脂率、BMI 和肌肉量会写入 Apple 健康。体脂率为健康参考数据，不替代医疗诊断。") }
+            Section("说明") { Text("测量记录保存在本机。Apple 健康同步默认关闭，开启后可选择同步体重、体脂率、BMI 和肌肉量。体脂率为健康参考数据，不替代医疗诊断。") }
             #if DEBUG
             Section("调试日志") {
                 Button("清空日志", role: .destructive) { scale.clearDebugLogs() }
@@ -951,7 +951,7 @@ enum HealthField: String, CaseIterable, Identifiable {
     func clearUnrecognizedWeight() { unrecognizedWeight = nil }
 
     var healthSyncMasterEnabled: Bool {
-        UserDefaults.standard.object(forKey: "afu.healthSyncEnabled") as? Bool ?? true
+        UserDefaults.standard.object(forKey: "afu.healthSyncEnabled.v2") as? Bool ?? false
     }
     func isHealthFieldEnabled(_ field: HealthField) -> Bool {
         healthFieldEnabled[field.rawValue] ?? true
