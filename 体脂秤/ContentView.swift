@@ -701,7 +701,7 @@ enum HealthField: String, CaseIterable, Identifiable {
     /// Automatic connection attempts are capped so a scale that stays
     /// unreachable is not chased forever; manual reconnect resets this.
     private var autoConnectAttempts = 0
-    private let maxAutoConnectAttempts = 3
+    private let maxAutoConnectAttempts = 2
     private var lastConnectFailureAt: Date?
     private var suppressAutoReconnect = false
     private var pairedPeripheralID: String? {
