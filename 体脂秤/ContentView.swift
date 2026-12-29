@@ -723,6 +723,8 @@ enum HealthField: String, CaseIterable, Identifiable {
     private var lastPacketAt: Date?
     private var stableCandidateWeight: Double?
     private var stableSince: Date?
+    private var stableTimer: DispatchWorkItem?
+    private var stableCandidateImpedance = 0.0
     private let healthStore = HKHealthStore()
     /// Per-field Apple Health switches (default on).
     @Published var healthFieldEnabled: [String: Bool] = [:] {
@@ -1008,7 +1010,11 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
         activePeripheral = nil
         liveWeight = 0.0
         impedance = 0.0
-        isStable = false
+        // Keep a pending stable candidate: if the scale disconnects
+        // right after the stable packet, the 2s timer still saves it.
+        // isStable stays as-is for that check; a reconnect starts fresh
+        // via the measuring/zero packets.
+        if stableCandidateWeight == nil { isStable = false }
         isMeasuring = false
         hasSavedMeasurement = false
         if UserDefaults.standard.bool(forKey: "afu.hasPairedScale") {
@@ -1065,19 +1071,47 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
     /// Only record once the on-scale weight has stayed stable
     /// (within 0.05 kg) for at least 2 seconds with valid impedance,
     /// so a premature "stable" packet does not save a wrong value.
+    private func cancelStableTimer() {
+        stableTimer?.cancel()
+        stableTimer = nil
+    }
+
     private func updateStabilityAndMaybeFinish() {
         guard isStable, liveWeight >= 2 else {
             stableCandidateWeight = nil
             stableSince = nil
+            stableCandidateImpedance = 0
+            cancelStableTimer()
             return
         }
+        if impedance > 0 { stableCandidateImpedance = impedance }
         if let candidate = stableCandidateWeight, abs(liveWeight - candidate) <= 0.05 {
             if let stableSince, Date().timeIntervalSince(stableSince) >= 2, impedance > 0 {
+                cancelStableTimer()
                 finishMeasurement()
             }
+            // Otherwise the timer scheduled when this candidate started
+            // fires at the 2s mark even if the scale stops sending
+            // packets (or disconnects) before another packet arrives.
         } else {
             stableCandidateWeight = liveWeight
             stableSince = .now
+            cancelStableTimer()
+            let candidate = liveWeight
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isStable,
+                      self.stableCandidateWeight == candidate,
+                      self.stableCandidateImpedance > 0 else { return }
+                // No step-off/unstable packet arrived in the window, so
+                // the candidate is still the measurement even if the
+                // scale stopped notifying or disconnected (which zeroes
+                // liveWeight/impedance). Restore the snapshot and save.
+                self.liveWeight = candidate
+                self.impedance = self.stableCandidateImpedance
+                self.finishMeasurement()
+            }
+            stableTimer = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.05, execute: work)
         }
     }
 
@@ -1094,6 +1128,16 @@ extension ScaleManager: @preconcurrency CBCentralManagerDelegate, @preconcurrenc
             isMeasuring = !packet.stable
             connectionState = packet.stable ? .connected : .measuring
 
+            if liveWeight < 1.0 {
+                // Stepped off: drop this session's impedance so the next
+                // person cannot be saved with the previous impedance.
+                impedance = 0
+            }
+            if isMeasuring && liveWeight > 3.0 && hasSavedMeasurement {
+                // A new measuring phase after a saved measurement is a
+                // new session; its impedance has not arrived yet.
+                impedance = 0
+            }
             if liveWeight < 1.0 || isMeasuring {
                 hasSavedMeasurement = false
             }
