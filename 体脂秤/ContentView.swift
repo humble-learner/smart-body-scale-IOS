@@ -704,6 +704,7 @@ enum HealthField: String, CaseIterable, Identifiable {
     private let maxAutoConnectAttempts = 2
     private var lastConnectFailureAt: Date?
     private var suppressAutoReconnect = false
+    private var connectAttemptID = 0
     private var pairedPeripheralID: String? {
         get { UserDefaults.standard.string(forKey: "afu.pairedPeripheralID") }
         set { UserDefaults.standard.set(newValue, forKey: "afu.pairedPeripheralID") }
@@ -785,7 +786,7 @@ enum HealthField: String, CaseIterable, Identifiable {
         // Already connected (or connecting): scanning again would flip the
         // UI back to "searching" even though data is flowing.
         if let activePeripheral, activePeripheral.state == .connected || activePeripheral.state == .connecting {
-            isScanning = false
+            if activePeripheral.state == .connected { isScanning = false }
             connectionState = activePeripheral.state == .connecting ? .connecting : (isMeasuring ? .measuring : .connected)
             return
         }
@@ -825,15 +826,20 @@ enum HealthField: String, CaseIterable, Identifiable {
             activePeripheral = known
             central.connect(known)
         }
+        scheduleConnectTimeout()
+    }
+    /// 60s cap per connection attempt, keyed by attempt id so tab
+    /// switches / foreground re-entry cannot cancel or revive it.
+    private func scheduleConnectTimeout() {
         scanTimeout?.cancel()
+        connectAttemptID += 1
+        let attempt = connectAttemptID
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.isScanning else { return }
+            guard let self, self.connectAttemptID == attempt else { return }
             self.central.stopScan(); self.isScanning = false
             if self.isConnected {
                 self.connectionState = self.isMeasuring ? .measuring : .connected
             } else {
-                // Give up this attempt instead of leaving a pending
-                // connection hanging indefinitely.
                 self.lastConnectFailureAt = .now
                 if let pending = self.activePeripheral, pending.state == .connecting {
                     self.suppressAutoReconnect = true
@@ -862,6 +868,7 @@ enum HealthField: String, CaseIterable, Identifiable {
         central.stopScan(); scanTimeout?.cancel(); isScanning = false
         if isManual { pairedPeripheralID = device.peripheral.identifier.uuidString }
         connectionState = .connecting; activePeripheral = device.peripheral; central.connect(device.peripheral)
+        scheduleConnectTimeout()
     }
     func unpair() {
         if let activePeripheral { central.cancelPeripheralConnection(activePeripheral) }
