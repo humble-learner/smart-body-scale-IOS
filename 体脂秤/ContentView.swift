@@ -58,6 +58,16 @@ struct ContentView: View {
         } message: {
             Text("首次使用时添加家庭成员，之后体脂秤会自动识别并归属测量记录。")
         }
+        .alert("同步到 Apple 健康？", isPresented: Binding(
+            get: { scale.pendingSyncPrompt != nil },
+            set: { if !$0 { scale.dismissPendingSync() } })) {
+            Button("不同步", role: .cancel) { scale.dismissPendingSync() }
+            Button("同步") { scale.confirmPendingSync() }
+        } message: {
+            if let m = scale.pendingSyncPrompt {
+                Text("本次测量 \(m.weight, specifier: "%.1f") kg，体脂率 \(m.bodyFat, specifier: "%.1f")%，是否同步到 Apple 健康？")
+            }
+        }
         .alert("可能是新成员", isPresented: $showingUnknownMember) {
             Button("暂不添加", role: .cancel) { scale.clearUnrecognizedWeight() }
             Button("添加成员") { showingMemberSheet = true }
@@ -741,6 +751,7 @@ enum HealthField: String, CaseIterable, Identifiable {
     @Published var isMeasuring = false
     @Published var isStable = false
     @Published var unrecognizedWeight: Double?
+    @Published var pendingSyncPrompt: BodyMeasurement?
     @Published var debugLogs: [String] = []
     private var hasSavedMeasurement = false
     private var lastSavedWeight = 0.0
@@ -949,7 +960,7 @@ enum HealthField: String, CaseIterable, Identifiable {
         if history.count > 1000 { history.removeLast(history.count - 1000) }
         if isNewMember && unrecognizedWeight == nil { unrecognizedWeight = liveWeight }
         saveHistory()
-        syncToHealth(measurement)
+        syncToHealth(measurement, promptIfManual: true)
         log("[BLE] Stored stable measurement")
     }
     func clearUnrecognizedWeight() { unrecognizedWeight = nil }
@@ -1010,12 +1021,24 @@ enum HealthField: String, CaseIterable, Identifiable {
     }
     /// Auto-sync a fresh measurement only when the user turned on
     /// 自动同步; default is manual sync after confirmation.
-    func syncToHealth(_ measurement: BodyMeasurement) {
-        guard UserDefaults.standard.bool(forKey: "afu.healthAutoSync") else { return }
+    func syncToHealth(_ measurement: BodyMeasurement, promptIfManual: Bool = false) {
+        let fields = pendingHealthFields(for: measurement)
+        guard !fields.isEmpty else { return }
+        if UserDefaults.standard.bool(forKey: "afu.healthAutoSync") {
+            syncHealth(items: [(measurement, fields)]) { _ in }
+        } else if promptIfManual {
+            // Manual mode: ask after the measurement completes.
+            pendingSyncPrompt = measurement
+        }
+    }
+    func confirmPendingSync() {
+        guard let measurement = pendingSyncPrompt else { return }
+        pendingSyncPrompt = nil
         let fields = pendingHealthFields(for: measurement)
         guard !fields.isEmpty else { return }
         syncHealth(items: [(measurement, fields)]) { _ in }
     }
+    func dismissPendingSync() { pendingSyncPrompt = nil }
     func syncAllHistoryToHealth(completion: @escaping (Bool) -> Void = { _ in }) {
         syncHealth(items: pendingHealthItems, completion: completion)
     }
