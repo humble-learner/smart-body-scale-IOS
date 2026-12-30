@@ -418,6 +418,7 @@ struct ProfileView: View {
     @EnvironmentObject private var scale: ScaleManager
     @AppStorage("afu.hasPairedScale") private var hasPairedScale = false
     @AppStorage("afu.healthSyncEnabled.v2") private var healthSyncEnabled = false
+    @AppStorage("afu.healthAutoSync") private var healthAutoSync = false
     @State private var showingAddMember = false
     @State private var showingDeleteAll = false
     @State private var showingHealthSync = false
@@ -455,6 +456,9 @@ struct ProfileView: View {
             Section("Apple 健康") {
                 Toggle("同步到 Apple 健康", isOn: $healthSyncEnabled)
                 if healthSyncEnabled {
+                    Toggle("自动同步新测量", isOn: $healthAutoSync)
+                    Text(healthAutoSync ? "测量完成后自动写入 Apple 健康。" : "默认手工同步：测量后到下方同步数据里确认再同步。")
+                        .font(.caption).foregroundStyle(.secondary)
                     ForEach(HealthField.allCases) { field in
                         Toggle(field.title, isOn: Binding(
                             get: { scale.isHealthFieldEnabled(field) },
@@ -473,7 +477,7 @@ struct ProfileView: View {
                     }
                 }
             }
-            Section("说明") { Text("测量记录保存在本机。Apple 健康同步默认关闭，开启后可选择同步体重、体脂率、BMI 和肌肉量。体脂率为健康参考数据，不替代医疗诊断。") }
+            Section("说明") { Text("测量记录保存在本机。Apple 健康同步默认关闭；开启后默认手工确认同步，也可打开自动同步。体脂率为健康参考数据，不替代医疗诊断。") }
             #if DEBUG
             Section("调试日志") {
                 Button("清空日志", role: .destructive) { scale.clearDebugLogs() }
@@ -1004,8 +1008,10 @@ enum HealthField: String, CaseIterable, Identifiable {
             }
         }
     }
-    /// Auto-sync a fresh measurement's enabled, unsynced fields.
+    /// Auto-sync a fresh measurement only when the user turned on
+    /// 自动同步; default is manual sync after confirmation.
     func syncToHealth(_ measurement: BodyMeasurement) {
+        guard UserDefaults.standard.bool(forKey: "afu.healthAutoSync") else { return }
         let fields = pendingHealthFields(for: measurement)
         guard !fields.isEmpty else { return }
         syncHealth(items: [(measurement, fields)]) { _ in }
